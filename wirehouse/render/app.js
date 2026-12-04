@@ -155,8 +155,29 @@
     module: 'crate', file: 'slot', table: 'slot', resource: 'slot',
   };
 
+  // Physical things. A node tagged "device:<type>" in its tech list is drawn as that object
+  // instead of the shape its kind would give it. The kind still picks the zone and the colour.
+  const DEVICE = {
+    router: { w: 5.4, d: 2.2, h: 2.6 }, switch: { w: 5.8, d: 2.2, h: 2.4 }, ap: { w: 2.8, d: 2.8, h: 3.6 },
+    server: { w: 4.2, d: 2.8, h: 2.4 }, nas: { w: 3.6, d: 3.0, h: 3.4 }, laptop: { w: 3.6, d: 2.8, h: 2.4 },
+    phone: { w: 3.6, d: 2.2, h: 2.4 }, iot: { w: 4.2, d: 2.8, h: 2.4 }, cloud: { w: 5.2, d: 3.2, h: 3.6 },
+    isp: { w: 3.2, d: 2.4, h: 3.0 }, vm: { w: 2.8, d: 2.0, h: 3.6 },
+  };
+  function deviceOf(n) {
+    const t = (n.tech || []).find((x) => typeof x === 'string' && x.startsWith('device:'));
+    const k = t && t.slice(7);
+    return k && DEVICE[k] ? k : null;
+  }
+  function shapeOf(n, fallback) {
+    const dv = deviceOf(n);
+    return dv ? 'dev-' + dv : (SHAPE[n.kind] || fallback);
+  }
+  const shownTech = (n) => (n.tech || []).filter((t) => !String(t).startsWith('device:'));
+
   function blockSize(n) {
     const files = (n.stats && n.stats.files) || 0;
+    const dv = deviceOf(n);
+    if (dv) return Object.assign({}, DEVICE[dv]);
     const shape = SHAPE[n.kind] || 'container';
     if (shape === 'crate') {
       const s = clamp(2.6 + Math.sqrt(files) * 0.3, 2.6, 5.6);
@@ -201,24 +222,44 @@
       if (z === 'ops') ops.push(n); else (byZone[z] = byZone[z] || []).push(n);
     }
     const sortFn = (a, b) => (KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind)) || a.name.localeCompare(b.name);
-    const GAP = 4.5;
+    const GAP = 4.5, LINE_GAP = 6;
+    // A zone with many blocks wraps onto more lines, so the floor stays close to square
+    // instead of turning into one long corridor. The limit grows slowly with the block count.
+    const allSizes = tops.map(blockSize);
+    const area = allSizes.reduce((s, b) => s + (b.w + GAP) * (b.d + LINE_GAP), 0);
+    const MAX_ROW = clamp(Math.sqrt(area) * 1.6, 60, 140);
     const rows = [];
     for (const Z of ZONES) {
       const list = (byZone[Z.id] || []).sort(sortFn);
       if (!list.length && Z.id !== 'edge' && Z.id !== 'clients') continue;
       const sizes = list.map(blockSize);
-      const width = sizes.reduce((s, b) => s + b.w, 0) + GAP * Math.max(0, list.length - 1);
-      const depth = Math.max(5, ...sizes.map((b) => b.d)) + 9;
-      rows.push({ Z, list, sizes, width, depth });
+      const lines = [];
+      let cur = null;
+      list.forEach((n, i) => {
+        const s = sizes[i];
+        if (!cur || (cur.items.length && cur.width + GAP + s.w > MAX_ROW)) { cur = { items: [], width: 0, depth: 0 }; lines.push(cur); }
+        cur.width += (cur.items.length ? GAP : 0) + s.w;
+        cur.depth = Math.max(cur.depth, s.d);
+        cur.items.push({ n, s });
+      });
+      if (!lines.length) lines.push({ items: [], width: 0, depth: 5 });
+      const width = Math.max(...lines.map((l) => l.width));
+      const depth = lines.reduce((s, l) => s + Math.max(5, l.depth), 0) + LINE_GAP * (lines.length - 1) + 9;
+      rows.push({ Z, lines, width, depth, count: list.length });
     }
     ops.sort(sortFn);
     const opsSizes = ops.map(blockSize);
-    const opsW = ops.length ? Math.max(...opsSizes.map((s) => s.w)) + 7 : 0;
+    // ops is a side strip: a grid of up to 3 columns when it would otherwise be too long
+    const opsCellW = ops.length ? Math.max(...opsSizes.map((s) => s.w)) + 3 : 0;
+    const opsCellD = ops.length ? Math.max(...opsSizes.map((s) => s.d)) + 4 : 0;
     const mainW = Math.max(40, ...rows.map((r) => r.width + 14));
-    const W = mainW + opsW;
     const ENTRY = 9;
     const rowsDepth = rows.reduce((s, r) => s + r.depth, 0);
-    const opsDepth = opsSizes.reduce((s, b) => s + b.d + 4, 0) + 6;
+    const opsCols = ops.length ? clamp(Math.ceil((ops.length * opsCellD) / Math.max(30, rowsDepth)), 1, 3) : 0;
+    const opsRows = opsCols ? Math.ceil(ops.length / opsCols) : 0;
+    const opsW = ops.length ? opsCols * opsCellW + 4 : 0;
+    const W = mainW + opsW;
+    const opsDepth = opsRows * opsCellD + 6;
     const Dp = Math.max(rowsDepth + ENTRY + 4, opsDepth + ENTRY, 40);
     const items = [];
     const zones = [];
@@ -226,23 +267,26 @@
     const cx = x0 + mainW / 2;
     let z = Dp / 2 - ENTRY;
     for (const r of rows) {
-      const zc = z - r.depth / 2;
-      zones.push({ id: r.Z.id, name: r.Z.name, hint: r.Z.hint, x0, x1: W / 2, z0: z - r.depth, z1: z, empty: !r.list.length });
-      let x = cx - r.width / 2;
-      r.list.forEach((n, i) => {
-        const s = r.sizes[i];
-        items.push({ id: n.id, x: x + s.w / 2, z: zc, w: s.w, d: s.d, h: s.h, shape: SHAPE[n.kind] || 'container' });
-        x += s.w + GAP;
+      zones.push({ id: r.Z.id, name: r.Z.name, hint: r.Z.hint, x0, x1: W / 2, z0: z - r.depth, z1: z, empty: !r.count });
+      let lz = z - 4.5;
+      r.lines.forEach((L) => {
+        const ld = Math.max(5, L.depth);
+        let x = cx - L.width / 2;
+        L.items.forEach(({ n, s }) => {
+          items.push({ id: n.id, x: x + s.w / 2, z: lz - ld / 2, w: s.w, d: s.d, h: s.h, shape: shapeOf(n, 'container') });
+          x += s.w + GAP;
+        });
+        lz -= ld + LINE_GAP;
       });
       z -= r.depth;
     }
     if (ops.length) {
       zones.push({ id: 'ops', name: 'Ops', hint: 'Build, deploy and watch', x0: -W / 2, x1: x0, z0: -Dp / 2, z1: Dp / 2 - ENTRY, empty: false, side: true });
-      let oz = Dp / 2 - ENTRY - 4;
+      const top = Dp / 2 - ENTRY - 4;
       ops.forEach((n, i) => {
         const s = opsSizes[i];
-        items.push({ id: n.id, x: -W / 2 + opsW / 2, z: oz - s.d / 2, w: s.w, d: s.d, h: s.h, shape: SHAPE[n.kind] || 'cabinet' });
-        oz -= s.d + 4;
+        const c = i % opsCols, r = Math.floor(i / opsCols);
+        items.push({ id: n.id, x: -W / 2 + 2 + opsCellW * (c + 0.5), z: top - opsCellD * r - opsCellD / 2, w: s.w, d: s.d, h: s.h, shape: shapeOf(n, 'cabinet') });
       });
     }
     return { R: ROOT, W, D: Dp, items, zones, racks: [], ports: [], wallH: 11 };
@@ -273,7 +317,7 @@
       const r = Math.floor(i / cols), c = i % cols;
       const inRow = Math.min(cols, crates.length - r * cols);
       const s = sizes[i];
-      items.push({ id: n.id, x: (c - (inRow - 1) / 2) * cell, z: z - r * cell - cell / 2, w: s.w, d: s.d, h: s.h, shape: SHAPE[n.kind] || 'crate' });
+      items.push({ id: n.id, x: (c - (inRow - 1) / 2) * cell, z: z - r * cell - cell / 2, w: s.w, d: s.d, h: s.h, shape: shapeOf(n, 'crate') });
     });
     z -= crateRows * cell + (crateRows ? 2 : 0);
     for (let k = 0; k < nRacks; k++) {
@@ -580,6 +624,156 @@
 
   function tagPick(obj, info) { obj.traverse((o) => { if (o.isMesh) { o.userData.pick = info; PICK.push(o); } }); }
 
+  // ── physical devices ─────────────────────────────────────────────────────
+  // Each model is built from simple boxes and cylinders, close enough to the real object to be
+  // recognised from across the floor. All parts are children of g; instBox parts use g's position.
+  const DEV = { white: 0xe9ebee, silver: 0xc8ccd2, dark: 0x2a2d33, black: 0x16181d, metal: 0x4b515b, port: 0x0e1014 };
+  function devStand(g, w, d, top) {
+    box(w, 0.12, d, DEV.metal, 0, top - 0.12, 0, g, { noEdges: true });
+    [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([sx, sz]) => box(0.12, top - 0.12, 0.12, DEV.metal, sx * (w / 2 - 0.1), 0, sz * (d / 2 - 0.1), g, { noEdges: true }));
+  }
+  function devPorts(g, n, x0, x1, y, z, rows, ledHex, phase0) {
+    const portM = mat(DEV.port, { noEdges: true });
+    const ledM = mat(0xffffff, { basic: true });
+    const step = (x1 - x0) / n;
+    for (let r = 0; r < rows; r++) for (let i = 0; i < n; i++) {
+      const px = x0 + step * (i + 0.5), py = y + r * 0.24;
+      instBox(step * 0.7, 0.16, 0.04, portM, px, py, z, g);
+      instBox(0.05, 0.04, 0.03, ledM, px - step * 0.25, py + 0.17, z, g, { color: (i + r) % 4 ? ledHex : 0xfbbf24, phase: phase0 + i * 2 + r });
+    }
+  }
+  function devGlass(g, w, h, d, x, y, z, hex) {   // a screen that lights up
+    return box(w, h, d, hex, x, y, z, g, { bright: true, emissive: 0.8, noEdges: true });
+  }
+  function drawDevice(kind, n, g, w, d, h, col) {
+    const front = (dd) => dd / 2 + 0.03;
+    if (kind === 'router' || kind === 'switch') {
+      const top = 1.3;
+      devStand(g, w * 0.92, d * 0.8, top);
+      const cw = w * 0.9, ch = kind === 'router' ? 0.75 : 0.6, cd = d * 0.72;
+      box(cw, ch, cd, DEV.white, 0, top, 0, g, { rough: 0.4 });
+      box(cw, 0.06, cd + 0.02, col, 0, top + ch - 0.03, 0, g, { bright: true, emissive: 0.6, noEdges: true });   // status light bar
+      const fz = front(cd);
+      if (kind === 'router') {
+        devGlass(g, 0.9, 0.42, 0.04, -cw / 2 + 0.75, top + 0.16, fz, col);
+        devPorts(g, 8, -cw / 2 + 1.4, cw / 2 - 1.1, top + 0.16, fz, 1, 0x4ade80, 0);
+        box(0.36, 0.2, 0.04, DEV.port, cw / 2 - 0.75, top + 0.16, fz, g, { noEdges: true });
+        box(0.36, 0.2, 0.04, DEV.port, cw / 2 - 0.32, top + 0.16, fz, g, { noEdges: true });
+      } else {
+        devGlass(g, 0.5, 0.36, 0.04, -cw / 2 + 0.4, top + 0.12, fz, col);
+        devPorts(g, 12, -cw / 2 + 0.8, cw / 2 - 0.9, top + 0.08, fz, 2, 0x4ade80, 5);
+        box(0.3, 0.18, 0.04, DEV.port, cw / 2 - 0.65, top + 0.2, fz, g, { noEdges: true });
+        box(0.3, 0.18, 0.04, DEV.port, cw / 2 - 0.28, top + 0.2, fz, g, { noEdges: true });
+      }
+      // patch cables dropping from the ports to the floor
+      const cableM = mat(kind === 'router' ? 0x60a5fa : 0xfbbf24, { noEdges: true });
+      for (let i = 0; i < 4; i++) instBox(0.05, top + 0.1, 0.05, cableM, -cw / 4 + i * (cw / 6), 0, fz + 0.12, g);
+    } else if (kind === 'ap') {
+      mesh(new THREE.CylinderGeometry(0.09, 0.12, h - 0.7, 10), mat(DEV.metal), 0, (h - 0.7) / 2, 0, g);
+      mesh(new THREE.CylinderGeometry(0.6, 0.7, 0.08, 18), mat(DEV.metal), 0, 0.04, 0, g);
+      box(1.7, 0.26, 1.7, DEV.white, 0, h - 0.7, 0, g, { rough: 0.35 });
+      const ring = mesh(new THREE.TorusGeometry(0.38, 0.05, 8, 28), mat(col, { bright: true, emissive: 0.9 }), 0, h - 0.43, 0, g);
+      ring.rotation.x = Math.PI / 2;
+      // Wi-Fi waves rise from the access point
+      const waves = [];
+      for (let k = 0; k < 3; k++) {
+        const wm = new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.5, depthWrite: false });
+        const wv = noCast(mesh(new THREE.TorusGeometry(0.6, 0.035, 6, 32), wm, 0, h - 0.35, 0, g));
+        wv.rotation.x = Math.PI / 2;
+        waves.push(wv);
+      }
+      ANIM.push((t) => waves.forEach((wv, k) => {
+        const p = (t * 0.45 + k / 3) % 1;
+        wv.scale.setScalar(0.6 + p * 1.6);
+        wv.position.y = h - 0.35 + p * 0.5;
+        wv.material.opacity = 0.55 * (1 - p);
+      }));
+    } else if (kind === 'server') {
+      const top = 1.1;
+      devStand(g, w * 0.9, d * 0.85, top);
+      const bw = 2.6, bh = 0.85, bd = 2.0;
+      box(bw, bh, bd, DEV.dark, 0, top, 0, g, { metal: 0.5, rough: 0.4 });
+      const ventM = mat(DEV.black, { noEdges: true });
+      for (let i = 0; i < 9; i++) instBox(0.07, bh * 0.6, 0.03, ventM, -bw / 2 + 0.5 + i * 0.16, top + bh * 0.2, front(bd), g);
+      devPorts(g, 4, bw / 2 - 1.0, bw / 2 - 0.15, top + 0.3, front(bd), 1, 0x60a5fa, 3);
+      box(0.12, 0.12, 0.03, 0x60a5fa, -bw / 2 + 0.22, top + bh - 0.25, front(bd), g, { basic: true, noEdges: true });
+      // a 10G link light on the back
+      box(0.5, 0.18, 0.04, col, 0, top + 0.3, -bd / 2 - 0.03, g, { bright: true, emissive: 0.8, noEdges: true });
+    } else if (kind === 'nas') {
+      box(w * 0.85, 0.2, d * 0.85, DEV.metal, 0, 0, 0, g, { noEdges: true });
+      const bw = w * 0.72, bh = h - 0.4, bd = d * 0.72;
+      box(bw, bh, bd, DEV.dark, 0, 0.2, 0, g, { metal: 0.4, rough: 0.45 });
+      const bayM = mat(0x5a606a, { noEdges: true });
+      const ledM = mat(0xffffff, { basic: true });
+      const cols = 4, rows = 2, bayW = (bw - 0.4) / cols, bayH = (bh - 0.9) / rows;
+      for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+        const bx = -bw / 2 + 0.2 + bayW * (c + 0.5), by = 0.45 + r * bayH;
+        instBox(bayW * 0.86, bayH * 0.86, 0.05, bayM, bx, by, front(bd), g);
+        instBox(0.07, 0.07, 0.04, ledM, bx, by + bayH * 0.72, front(bd) + 0.02, g, { color: 0x4ade80, phase: r * 4 + c });
+      }
+      devGlass(g, bw * 0.5, 0.25, 0.04, 0, bh - 0.15, front(bd), col);
+    } else if (kind === 'laptop') {
+      const top = 1.2;
+      devStand(g, w * 0.9, d * 0.8, top);
+      box(2.2, 0.08, 1.5, DEV.silver, 0, top, 0.1, g, { metal: 0.6, rough: 0.35 });
+      box(1.8, 0.02, 0.7, DEV.dark, 0, top + 0.08, 0.15, g, { noEdges: true });
+      const lid = new THREE.Group();
+      lid.position.set(0, top + 0.08, -0.62);
+      lid.rotation.x = -0.28;
+      box(2.2, 1.45, 0.06, DEV.silver, 0, 0, 0, lid, { metal: 0.6, rough: 0.35 });
+      devGlass(lid, 1.95, 1.2, 0.02, 0, 0.12, 0.04, col);
+      g.add(lid);
+    } else if (kind === 'phone') {
+      box(w * 0.85, 0.9, d * 0.7, DEV.metal, 0, 0, 0, g, { noEdges: true });
+      [[-1.0, 0.55, 1.1, 0.1], [0.05, 1.0, 1.45, -0.05], [1.0, 0.55, 1.1, -0.15]].forEach(([px, pw, ph, rz]) => {
+        const dev = new THREE.Group();
+        dev.position.set(px, 0.9, 0);
+        dev.rotation.set(-0.2, 0, rz);
+        box(pw, ph, 0.07, DEV.black, 0, 0, 0, dev, { metal: 0.3 });
+        devGlass(dev, pw * 0.86, ph * 0.88, 0.02, 0, ph * 0.06, 0.045, col);
+        g.add(dev);
+      });
+    } else if (kind === 'iot') {
+      const top = 1.0;
+      devStand(g, w * 0.9, d * 0.8, top);
+      // kettle
+      mesh(new THREE.CylinderGeometry(0.38, 0.45, 0.9, 18), mat(DEV.silver, { metal: 0.6 }), -1.2, top + 0.45, 0, g);
+      const handle = mesh(new THREE.TorusGeometry(0.25, 0.05, 6, 14, Math.PI), mat(DEV.black), -1.62, top + 0.5, 0, g);
+      handle.rotation.z = Math.PI / 2;
+      // printer
+      box(1.3, 0.55, 0.9, DEV.white, 0.15, top, 0, g);
+      box(0.9, 0.04, 0.5, 0xf8f8f8, 0.15, top + 0.55, -0.1, g, { noEdges: true });
+      // thermostat on a post
+      box(0.1, 1.1, 0.1, DEV.metal, 1.4, top, -0.3, g, { noEdges: true });
+      const th = mesh(new THREE.CylinderGeometry(0.32, 0.32, 0.08, 20), mat(DEV.black), 1.4, top + 1.1, -0.22, g);
+      th.rotation.x = Math.PI / 2;
+      const thf = mesh(new THREE.CircleGeometry(0.24, 20), mat(col, { bright: true, emissive: 0.8 }), 1.4, top + 1.1, -0.17, g);
+      thf.rotation.y = 0;
+    } else if (kind === 'cloud') {
+      const cloud = new THREE.Group();
+      [[0, 0, 0.95], [-0.95, -0.2, 0.7], [0.95, -0.2, 0.72], [-0.45, 0.45, 0.65], [0.5, 0.4, 0.7]].forEach(([px, py, r]) =>
+        mesh(new THREE.SphereGeometry(r, 18, 12), mat(T.glow ? col : 0xf3f5f8, { bright: true, emissive: T.glow ? 0.35 : 0.05 }), px, py, 0, cloud));
+      cloud.position.set(0, h - 1.2, 0);
+      g.add(noCast(cloud));
+      mesh(new THREE.CylinderGeometry(0.05, 0.05, h - 1.6, 6), mat(col, { bright: true, emissive: 0.6 }), 0, (h - 1.6) / 2, 0, g);
+      ANIM.push((t) => { cloud.position.y = h - 1.2 + Math.sin(t * 0.9) * 0.15; });
+    } else if (kind === 'isp') {
+      box(1.3, 2.1, 1.0, 0x3f6b3a, 0, 0, 0, g, { rough: 0.8 });
+      box(1.36, 0.12, 1.06, 0x2f5530, 0, 2.1, 0, g, { noEdges: true });
+      const curve = new THREE.CatmullRomCurve3([new THREE.Vector3(0.65, 1.2, 0), new THREE.Vector3(1.2, 0.8, 0.3), new THREE.Vector3(1.3, 0.05, 0.9)]);
+      mesh(new THREE.TubeGeometry(curve, 16, 0.07, 8, false), mat(0xff7a1a, { bright: true, emissive: 0.5 }), 0, 0, 0, g);
+      box(0.5, 0.3, 0.04, col, 0, 1.4, 0.53, g, { bright: true, emissive: 0.8, noEdges: true });
+    } else if (kind === 'vm') {
+      // a virtual machine or container: a glass case, so it reads as "not a physical box"
+      const gm = mat(col, { opacity: 0.28, bright: true });
+      const shell = mesh(new THREE.BoxGeometry(w * 0.85, h * 0.9, d * 0.85), gm, 0, h * 0.45, 0, g);
+      shell.add(new THREE.LineSegments(geo(new THREE.EdgesGeometry(shell.geometry)), lineMat(col, 0.95)));
+      box(w * 0.4, h * 0.25, d * 0.4, col, 0, h * 0.3, 0, g, { bright: true, emissive: 0.5 });
+    } else {
+      box(w, h, d, col, 0, 0, 0, g);
+    }
+  }
+
   function makeBlock(it) {
     const n = N.get(it.id);
     const g = new THREE.Group();
@@ -587,7 +781,9 @@
     const col = kindHex(n.kind);
     const { w, d, h } = it;
     const S = it.shape;
-    if (S === 'container' || S === 'dock' || S === 'machine' || S === 'stack') {
+    if (S.startsWith('dev-')) {
+      drawDevice(S.slice(4), n, g, w, d, h, col);
+    } else if (S === 'container' || S === 'dock' || S === 'machine' || S === 'stack') {
       if (S === 'stack') {
         const bw = w / 2 - 0.15, bd = d / 2 - 0.1;
         [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([sx, sz], i) => box(bw, h * (i % 2 ? 0.45 : 0.5), bd, col, sx * (bw / 2 + 0.07), 0, sz * (bd / 2 + 0.05), g));
@@ -626,7 +822,7 @@
       box(w, h * 0.22, d, col, 0, 0, 0, g);
       box(w * 0.08, h * 0.35, 0.3, 0x2a2f3a, 0, h * 0.22, 0, g, { noEdges: true });
       const scr = box(w * 0.96, h * 0.52, 0.28, col, 0, h * 0.46, 0, g);
-      const face = decal([shortName(n.name, 20), (n.tech || [])[0] || KIND_LABEL[n.kind]], w * 0.58, {
+      const face = decal([shortName(n.name, 20), shownTech(n)[0] || KIND_LABEL[n.kind]], w * 0.58, {
         bg: T.glow ? 'rgba(10,30,50,0.9)' : 'rgba(240,248,255,0.95)', ink: T.glow ? '#bfefff' : '#1b2330', big: 60,
       });
       face.position.set(0, h * 0.72, 0.16);
@@ -1978,7 +2174,7 @@
     const col = css(kindHex(n.kind));
     const inRoom = itemsById.has(id);
     const isOutside = !inRoom && !!opts.port;
-    const chips = (n.tech || []).slice(0, 6).map((t) => `<span class="chip">${esc(t)}</span>`);
+    const chips = shownTech(n).slice(0, 6).map((t) => `<span class="chip">${esc(t)}</span>`);
     if (n.test) chips.push('<span class="chip">Test code</span>');
     if (n.confidence === 'INFERRED') chips.push('<span class="chip warn">Inferred</span>');
     if (n.stale) chips.push('<span class="chip warn">Description may be out of date</span>');

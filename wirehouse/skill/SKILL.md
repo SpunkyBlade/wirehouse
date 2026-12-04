@@ -68,6 +68,13 @@ How to do it well:
   *inferred*).
 - **Rename sparingly.** Set `name` only when the folder name hides what the block is
   (`superdb` -> "Market data warehouse"). Never repeat the path as the name.
+- **Physical things.** When the project documents real hardware (routers, switches, servers, NAS
+  boxes, laptops, phones), add each one with `add_nodes` and put a `device:<type>` tag in its
+  `tech` list, for example `"tech": ["device:router"]`. Types: `router`, `switch`, `ap`, `server`,
+  `nas`, `laptop`, `phone`, `iot`, `cloud` (a hosted provider), `isp` (the internet line) and `vm`
+  (a virtual machine or LXC container). The block is then drawn as that object; `kind` still picks
+  the zone. Cite the inventory or doc line in `locations`, and link a guest to its host with a
+  `provisions` edge from the host.
 - If something notable is missing, say so in a description instead of inventing it
   (for example, no authentication layer at all).
 - Copy each `hash` exactly, keep entries that are already in the file, and never write
